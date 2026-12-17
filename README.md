@@ -59,20 +59,25 @@ python3 viewer.py --url rtsp://admin:<password>@192.168.30.24/V_ENC_001
 python3 viewer.py --no-audio
 ```
 
-### 3. Deteksi AI YOLO11 (`detect.py`)
+### 3. Deteksi AI YOLO (`detect.py`)
+
+Model deteksi masker & helm (`models/ppe_mask_helmet.pt`, berbasis `keremberke/yolov8s-protective-equipment-detection`) mendukung kelas `helmet`, `mask`, `no_helmet`, dan `no_mask`.
 
 ```bash
-# Deteksi orang real-time pada kamera .24 (SubStream)
+# Deteksi masker & helm real-time pada kamera .24 (default)
 .venv/bin/python detect.py --cam 24
 
 # Kamera .14
 .venv/bin/python detect.py --cam 14
 
+# Mode deteksi orang (YOLO11n COCO)
+.venv/bin/python detect.py --cam 24 --mode person
+
 # Simpan snapshot otomatis saat ada deteksi (jeda 10 detik)
 .venv/bin/python detect.py --cam 24 --save-dir snapshots
 
-# Pakai model kustom (mis. deteksi masker & helm)
-.venv/bin/python detect.py --cam 24 --model path/to/mask_helmet.pt --all-classes
+# Pakai model kustom lain (.pt / .onnx)
+.venv/bin/python detect.py --cam 24 --model path/to/model.onnx --all-classes
 ```
 
 Opsional: buat file `.env` (jangan di-commit) berisi:

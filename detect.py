@@ -1,19 +1,32 @@
 #!/usr/bin/env python3
 """
-detect.py - Deteksi objek real-time pada stream RTSP CCTV menggunakan OpenCV + YOLO11.
+detect.py - Deteksi objek real-time pada stream RTSP CCTV menggunakan OpenCV + YOLO.
 
 Contoh pemakaian:
-  .venv/bin/python detect.py
-  .venv/bin/python detect.py --cam 14
-  .venv/bin/python detect.py --url rtsp://admin:admin@192.168.30.24/V_ENC_001
-  .venv/bin/python detect.py --model path/to/mask_helmet.pt --all-classes
+  # Mode deteksi 2-tahap (deteksi person -> crop kepala -> cek masker & helm)
+  .venv/bin/python detect.py --cam 14 --mode two-stage
+
+  # Mode deteksi masker & helm langsung (memakai models/ppe_mask_helmet.pt)
+  .venv/bin/python detect.py --cam 24
+
+  # Mode deteksi orang (memakai yolo11n.pt)
+  .venv/bin/python detect.py --cam 24 --mode person
+
+  # Kamera .14 + simpan snapshot otomatis
+  .venv/bin/python detect.py --cam 14 --save-dir snapshots
 """
 
 import argparse
+import math
 import os
-import sys
+import shutil
+import struct
+import subprocess
+import tempfile
 import threading
 import time
+import wave
+from collections import Counter, deque
 from pathlib import Path
 
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
@@ -26,6 +39,13 @@ CAMERA_PRESETS = {
     "14": "rtsp://admin:admin@192.168.30.14:8554/Streaming/Channels/102",
     "24": "rtsp://admin:admin@192.168.30.24/V_ENC_001",
 }
+
+DEFAULT_PPE_MODEL = Path(__file__).resolve().parent / "models" / "ppe_mask_helmet.pt"
+DEFAULT_HELMET_MODEL = Path(__file__).resolve().parent / "models" / "helmet.pt"
+DEFAULT_MASK_MODEL = Path(__file__).resolve().parent / "models" / "face_mask.pt"
+# Kelas di models/ppe_mask_helmet.pt: 2=helmet, 3=mask, 6=no_helmet, 7=no_mask
+MASK_HELMET_CLASSES = [2, 3, 6, 7]
+HELMET_ONLY_CLASSES = [2, 6]
 
 
 class LatestFrameReader:
@@ -69,6 +89,62 @@ class LatestFrameReader:
         self.cap.release()
 
 
+class BeepPlayer:
+    """Putar suara bip/buzzer berbeda untuk masker dan helm (non-blocking via afplay)."""
+
+    def __init__(self, enabled: bool, cooldown: float = 3.0) -> None:
+        self.enabled = enabled
+        self.cooldown = cooldown
+        self._last_played: dict[str, float] = {}
+        self._sounds: dict[str, Path] = {}
+        self._afplay = shutil.which("afplay")
+        if self.enabled and self._afplay:
+            tmp_dir = Path(tempfile.gettempdir()) / "cctv_beeps"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            # Masker: 1 nada 880 Hz (140 ms)
+            self._sounds["mask"] = self._ensure_wav(tmp_dir / "beep_mask.wav", [(880.0, 0.14)])
+            # Helm: 2 nada cepat 1320 Hz (90 ms + jeda 60 ms + 90 ms)
+            self._sounds["helmet"] = self._ensure_wav(
+                tmp_dir / "beep_helmet.wav",
+                [(1320.0, 0.09), (0.0, 0.06), (1320.0, 0.09)],
+            )
+
+    @staticmethod
+    def _ensure_wav(path: Path, segments: list[tuple[float, float]], sample_rate: int = 22050) -> Path:
+        if path.is_file():
+            return path
+        frames = bytearray()
+        amp = 14000
+        for freq, dur in segments:
+            n_samples = int(sample_rate * dur)
+            for i in range(n_samples):
+                if freq <= 0:
+                    val = 0
+                else:
+                    # Envelope halus di awal/akhir agar tidak bunyi 'klik'
+                    fade = min(1.0, i / 150.0, (n_samples - 1 - i) / 150.0)
+                    val = int(amp * fade * math.sin(2.0 * math.pi * freq * i / sample_rate))
+                frames.extend(struct.pack("<h", val))
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(bytes(frames))
+        return path
+
+    def play(self, kind: str) -> None:
+        if not self.enabled or not self._afplay:
+            return
+        wav = self._sounds.get(kind)
+        if not wav:
+            return
+        now = time.monotonic()
+        if (now - self._last_played.get(kind, 0.0)) < self.cooldown:
+            return
+        self._last_played[kind] = now
+        subprocess.Popen([self._afplay, str(wav)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def resolve_device(requested: str | None) -> str:
     if requested:
         return requested
@@ -77,15 +153,212 @@ def resolve_device(requested: str | None) -> str:
     return "cpu"
 
 
+POSITIVE_LABELS = {"helmet", "With Helmet", "mask", "Bermasker"}
+
+
+def _pick_top_detection(res):
+    """Ambil 1 deteksi terbaik; prioritaskan label positif (helmet/mask) jika sama-sama terdeteksi."""
+    if res.boxes is None or len(res.boxes) == 0:
+        return None
+    confs = res.boxes.conf.tolist()
+    clss = res.boxes.cls.tolist()
+    xyxys = res.boxes.xyxy.tolist()
+
+    pos_indices = [i for i, c in enumerate(clss) if res.names[int(c)] in POSITIVE_LABELS]
+    pool = pos_indices if pos_indices else list(range(len(confs)))
+    best_idx = max(pool, key=lambda i: confs[i])
+    box = [int(v) for v in xyxys[best_idx]]
+    label = res.names[int(clss[best_idx])]
+    return box, label, confs[best_idx]
+
+
+def _draw_box_label(annotated, box: list[int], label: str, conf: float) -> None:
+    gx1, gy1, gx2, gy2 = box
+    is_violation = (
+        label == "face"
+        or label.startswith("no_")
+        or label.startswith("Tidak_")
+        or label.startswith("Without ")
+    )
+    color = (0, 0, 255) if is_violation else (0, 255, 0)
+    cv2.rectangle(annotated, (gx1, gy1), (gx2, gy2), color, 2)
+    cv2.putText(
+        annotated,
+        f"{label} {conf:.2f}",
+        (gx1, max(16, gy1 - 6)),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        color,
+        2,
+    )
+
+
+class LabelSmoother:
+    """Stabilkan label antar-frame agar tulisan tidak berkedip."""
+
+    def __init__(self, window: int = 5) -> None:
+        self.window = max(1, window)
+        self._history: dict[tuple[int, str], deque[str | None]] = {}
+
+    def update(self, slot: int, kind: str, label: str | None) -> str | None:
+        if self.window <= 1:
+            return label
+        key = (slot, kind)
+        buf = self._history.setdefault(key, deque(maxlen=self.window))
+        buf.append(label)
+        valid = [x for x in buf if x is not None]
+        if not valid:
+            return None
+        top_label, top_count = Counter(valid).most_common(1)[0]
+        min_hits = (self.window + 1) // 2
+        return top_label if top_count >= min_hits else None
+
+
+def run_two_stage(
+    frame,
+    person_model: YOLO,
+    ppe_model: YOLO,
+    mask_model: YOLO | None,
+    ppe_classes: list[int] | None,
+    smoother: LabelSmoother,
+    person_conf: float,
+    helmet_conf: float,
+    mask_conf: float,
+    imgsz: int,
+    device: str,
+) -> tuple:
+    """Tahap 1: deteksi person; Tahap 2: crop area kepala/atas untuk cek masker & helm."""
+    annotated = frame.copy()
+    h, w = frame.shape[:2]
+    counts: Counter[str] = Counter()
+
+    p_results = person_model.predict(
+        frame,
+        conf=person_conf,
+        imgsz=imgsz,
+        classes=[0],
+        device=device,
+        verbose=False,
+    )
+    boxes = p_results[0].boxes
+    if boxes is None or len(boxes) == 0:
+        # Fallback jika orang terlalu dekat sehingga tidak terdeteksi utuh sebagai 'person'
+        ppe_res = ppe_model.predict(
+            frame, conf=helmet_conf, imgsz=imgsz, classes=ppe_classes, device=device, verbose=False
+        )[0]
+        top_ppe = _pick_top_detection(ppe_res)
+        stable_ppe = smoother.update(0, "helmet", top_ppe[1] if top_ppe else None)
+        if stable_ppe and top_ppe and top_ppe[1] == stable_ppe:
+            counts[stable_ppe] += 1
+            _draw_box_label(annotated, top_ppe[0], stable_ppe, top_ppe[2])
+
+        if mask_model is not None:
+            mask_res = mask_model.predict(frame, conf=mask_conf, imgsz=imgsz, device=device, verbose=False)[0]
+            top_mask = _pick_top_detection(mask_res)
+            stable_mask = smoother.update(0, "mask", top_mask[1] if top_mask else None)
+            if stable_mask and top_mask and top_mask[1] == stable_mask:
+                counts[stable_mask] += 1
+                _draw_box_label(annotated, top_mask[0], stable_mask, top_mask[2])
+
+        total_hits = sum(v for k, v in counts.items() if k != "person")
+        return annotated, counts, total_hits
+
+    sorted_boxes = sorted(boxes.xyxy.tolist(), key=lambda b: (b[0] + b[2]) / 2.0)
+
+    for slot, box in enumerate(sorted_boxes):
+        x1, y1, x2, y2 = [int(v) for v in box]
+        counts["person"] += 1
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 180, 0), 2)
+
+        # Fokus ke area kepala/atas tubuh dengan padding lebih lega agar helm jarak 1m tidak terlalu mepet tepi crop
+        pad_x = max(16, int((x2 - x1) * 0.20))
+        pad_y = max(16, int((y2 - y1) * 0.15))
+        head_ratio = 0.75 if y2 >= h - 15 else 0.50
+        cx1 = max(0, x1 - pad_x)
+        cy1 = max(0, y1 - pad_y)
+        cx2 = min(w, x2 + pad_x)
+        cy2 = min(h, y1 + int((y2 - y1) * head_ratio))
+        if (cx2 - cx1) < 20 or (cy2 - cy1) < 20:
+            continue
+
+        crop = frame[cy1:cy2, cx1:cx2]
+        ppe_res = ppe_model.predict(
+            crop,
+            conf=helmet_conf,
+            imgsz=480,
+            classes=ppe_classes,
+            device=device,
+            verbose=False,
+        )[0]
+        top_ppe = _pick_top_detection(ppe_res)
+        # Jika jarak dekat (~1m), helm di crop terlalu besar/out-of-scale; cek juga full frame
+        if (not top_ppe or top_ppe[1] not in POSITIVE_LABELS) and (y2 - y1) >= h * 0.60:
+            full_ppe_res = ppe_model.predict(
+                frame,
+                conf=helmet_conf,
+                imgsz=imgsz,
+                classes=ppe_classes,
+                device=device,
+                verbose=False,
+            )[0]
+            full_top = _pick_top_detection(full_ppe_res)
+            if full_top and full_top[1] in POSITIVE_LABELS:
+                top_ppe = full_top
+                # Sudah koordinat full frame
+                offset_ppe = (0, 0)
+            else:
+                offset_ppe = (cx1, cy1)
+        else:
+            offset_ppe = (cx1, cy1)
+
+        stable_ppe = smoother.update(slot, "helmet", top_ppe[1] if top_ppe else None)
+        if stable_ppe and top_ppe and top_ppe[1] == stable_ppe:
+            bx1, by1, bx2, by2 = top_ppe[0]
+            ox, oy = offset_ppe
+            counts[stable_ppe] += 1
+            _draw_box_label(annotated, [ox + bx1, oy + by1, ox + bx2, oy + by2], stable_ppe, top_ppe[2])
+
+        if mask_model is not None:
+            mask_res = mask_model.predict(
+                crop,
+                conf=mask_conf,
+                imgsz=320,
+                device=device,
+                verbose=False,
+            )[0]
+            top_mask = _pick_top_detection(mask_res)
+            stable_mask = smoother.update(slot, "mask", top_mask[1] if top_mask else None)
+            if stable_mask and top_mask and top_mask[1] == stable_mask:
+                bx1, by1, bx2, by2 = top_mask[0]
+                counts[stable_mask] += 1
+                _draw_box_label(annotated, [cx1 + bx1, cy1 + by1, cx1 + bx2, cy1 + by2], stable_mask, top_mask[2])
+
+    total_hits = sum(v for k, v in counts.items() if k != "person")
+    return annotated, counts, total_hits
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Deteksi YOLO11 real-time dari RTSP CCTV")
+    default_mode = "mask-helmet" if DEFAULT_PPE_MODEL.is_file() else "person"
+
+    parser = argparse.ArgumentParser(description="Deteksi YOLO real-time (masker/helm atau orang) dari RTSP CCTV")
     parser.add_argument("--cam", choices=tuple(CAMERA_PRESETS), default="24", help="Preset kamera (default: 24)")
     parser.add_argument("--url", help="URL rtsp:// lengkap atau '0' untuk webcam")
-    parser.add_argument("--model", default="yolo11n.pt", help="Path model YOLO (.pt / .onnx), default: yolo11n.pt")
-    parser.add_argument("--conf", type=float, default=0.4, help="Confidence threshold (default: 0.4)")
+    parser.add_argument(
+        "--mode",
+        choices=("mask-helmet", "two-stage", "person"),
+        default=default_mode,
+        help=f"Mode deteksi (default: {default_mode})",
+    )
+    parser.add_argument("--model", help="Override path model YOLO (.pt / .onnx)")
+    parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold person/umum (default: 0.35)")
+    parser.add_argument("--helmet-conf", type=float, default=0.25, help="Confidence threshold helm (default: 0.25)")
+    parser.add_argument("--mask-conf", type=float, default=0.40, help="Confidence threshold masker (default: 0.40)")
+    parser.add_argument("--smooth", type=int, default=5, help="Jendela stabilisasi label (frame, default: 5)")
+    parser.add_argument("--beep", action="store_true", help="Bunyikan suara bip berbeda saat masker/helm terdeteksi")
+    parser.add_argument("--beep-cooldown", type=float, default=3.0, help="Jeda minimal antar-bip (detik, default: 3.0)")
     parser.add_argument("--imgsz", type=int, default=640, help="Ukuran input YOLO (default: 640)")
     parser.add_argument("--device", help="Device inference (mps, cpu, cuda). Default: auto")
-    parser.add_argument("--all-classes", action="store_true", help="Deteksi semua kelas model (default: hanya person)")
+    parser.add_argument("--all-classes", action="store_true", help="Tampilkan semua kelas yang ada di model")
     parser.add_argument("--save-dir", help="Simpan snapshot saat ada deteksi ke folder ini")
     parser.add_argument("--cooldown", type=float, default=10.0, help="Jeda simpan snapshot (detik, default: 10)")
     args = parser.parse_args()
@@ -97,11 +370,48 @@ def main() -> int:
     else:
         source = CAMERA_PRESETS[args.cam]
 
-    device = resolve_device(args.device)
-    print(f"Memuat model {args.model} di device '{device}'...")
-    model = YOLO(args.model)
+    if args.model:
+        model_path = args.model
+    elif args.mode == "two-stage":
+        if DEFAULT_HELMET_MODEL.is_file():
+            model_path = str(DEFAULT_HELMET_MODEL)
+        elif DEFAULT_PPE_MODEL.is_file():
+            model_path = str(DEFAULT_PPE_MODEL)
+        else:
+            raise FileNotFoundError("Model helm/PPE tidak ditemukan di folder models/.")
+    elif args.mode == "mask-helmet":
+        if not DEFAULT_PPE_MODEL.is_file():
+            raise FileNotFoundError(
+                f"Model PPE tidak ditemukan di {DEFAULT_PPE_MODEL}. "
+                "Jalankan download model atau gunakan --mode person."
+            )
+        model_path = str(DEFAULT_PPE_MODEL)
+    else:
+        model_path = "yolo11n.pt"
 
-    classes = None if args.all_classes else [0]  # 0 = 'person' di COCO
+    mask_model = YOLO(str(DEFAULT_MASK_MODEL)) if (args.mode == "two-stage" and DEFAULT_MASK_MODEL.is_file()) else None
+
+    if args.all_classes:
+        classes = None
+    elif args.mode == "two-stage" and not args.model:
+        if model_path == str(DEFAULT_HELMET_MODEL):
+            classes = None
+        else:
+            classes = HELMET_ONLY_CLASSES if mask_model is not None else MASK_HELMET_CLASSES
+    elif args.mode == "mask-helmet" and not args.model:
+        classes = MASK_HELMET_CLASSES
+    elif args.mode == "person" and not args.model:
+        classes = [0]
+    else:
+        classes = None
+
+    device = resolve_device(args.device)
+    print(f"Mode: {args.mode} | Model: {model_path} | Device: {device}")
+    model = YOLO(model_path)
+    person_model = YOLO("yolo11n.pt") if args.mode == "two-stage" else None
+    smoother = LabelSmoother(args.smooth)
+    beeper = BeepPlayer(args.beep, args.beep_cooldown)
+
     save_dir = Path(args.save_dir) if args.save_dir else None
     if save_dir:
         save_dir.mkdir(parents=True, exist_ok=True)
@@ -111,7 +421,7 @@ def main() -> int:
 
     last_saved = 0.0
     prev_time = time.monotonic()
-    window_name = "AI CCTV - YOLO11 (tekan 'q' untuk keluar)"
+    window_name = f"AI CCTV ({args.mode}) - tekan 'q' untuk keluar"
 
     try:
         while True:
@@ -120,36 +430,60 @@ def main() -> int:
                 time.sleep(0.02)
                 continue
 
-            results = model.predict(
-                frame,
-                conf=args.conf,
-                imgsz=args.imgsz,
-                classes=classes,
-                device=device,
-                verbose=False,
-            )
-            result = results[0]
-            annotated = result.plot()
-
+            if args.mode == "two-stage" and person_model is not None:
+                annotated, counts, num_boxes = run_two_stage(
+                    frame,
+                    person_model,
+                    model,
+                    mask_model,
+                    classes,
+                    smoother,
+                    args.conf,
+                    args.helmet_conf,
+                    args.mask_conf,
+                    args.imgsz,
+                    device,
+                )
+            else:
+                results = model.predict(
+                    frame,
+                    conf=args.conf,
+                    imgsz=args.imgsz,
+                    classes=classes,
+                    device=device,
+                    verbose=False,
+                )
+                result = results[0]
+                annotated = result.plot()
+                counts = Counter(result.names[int(cls_id)] for cls_id in result.boxes.cls.tolist())
+                num_boxes = len(result.boxes)
             now = time.monotonic()
             fps = 1.0 / max(now - prev_time, 1e-6)
             prev_time = now
+
+            summary = " | ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+            hud = f"FPS: {fps:.1f}" + (f" | {summary}" if summary else "")
             cv2.putText(
                 annotated,
-                f"FPS: {fps:.1f}",
+                hud,
                 (10, 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
+                0.7,
                 (0, 255, 0),
                 2,
             )
 
-            if save_dir and len(result.boxes) > 0 and (time.time() - last_saved) >= args.cooldown:
+            if counts.get("Bermasker", 0) > 0 or counts.get("mask", 0) > 0:
+                beeper.play("mask")
+            if counts.get("helmet", 0) > 0 or counts.get("With Helmet", 0) > 0:
+                beeper.play("helmet")
+
+            if save_dir and num_boxes > 0 and (time.time() - last_saved) >= args.cooldown:
                 ts = time.strftime("%Y%m%d_%H%M%S")
                 out_path = save_dir / f"detect_{ts}.jpg"
                 cv2.imwrite(str(out_path), annotated)
                 last_saved = time.time()
-                print(f"Snapshot tersimpan: {out_path}")
+                print(f"Snapshot tersimpan: {out_path} ({summary})")
 
             cv2.imshow(window_name, annotated)
             key = cv2.waitKey(1) & 0xFF

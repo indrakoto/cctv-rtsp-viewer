@@ -4,4 +4,5 @@ __pycache__/
 *.pyc
 *.pt
 *.onnx
+models/
 snapshots/
