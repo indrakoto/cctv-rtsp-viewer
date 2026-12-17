@@ -1,39 +1,78 @@
-# CCTV RTSP Viewer & Probe
+# CCTV RTSP Viewer, ONVIF Probe & AI YOLO11
 
-Skrip Python ringan untuk menguji koneksi RTSP dan menampilkan stream 1 kamera CCTV menggunakan `ffprobe` / `ffplay` (dari paket `ffmpeg` Homebrew).
+Kumpulan skrip Python untuk menemukan stream RTSP kamera CCTV (termasuk via ONVIF), menampilkan live video dengan `ffplay`, dan menjalankan deteksi objek real-time menggunakan OpenCV + YOLO11.
 
 ## Konteks Perangkat & Jaringan
 
-Semua kamera sudah di-**static DHCP lease** di MikroTik (`dhcp-iot`, `192.168.30.0/24` / `bridge-vlan-iot`). MikroTik **tidak memblokir** trafik RTSP antarperangkat di subnet ini.
+Semua kamera menggunakan **static DHCP lease** di MikroTik (`dhcp-iot`, `192.168.30.0/24` / `bridge-vlan-iot`). MikroTik **tidak memblokir** trafik RTSP/ONVIF antarperangkat di subnet ini.
 
-| IP | MAC Address | Hostname | Status Port & Temuan Terakhir |
-|---|---|---|---|
-| `192.168.30.14` | `9C:1C:37:09:ED:78` | `106135362` | Port `554` *Connection refused* (RTSP/ONVIF nonaktif di kamera) |
-| `192.168.30.17` | `F4:B1:9C:FA:BB:18` | `106001639` | Port `554` *Connection refused* (RTSP/ONVIF nonaktif di kamera) |
-| `192.168.30.24` | `C0:2E:DF:9E:8B:59` | `TUYA_IPC` | Port `554` **terbuka** (`nginx/1.17.8`), port `6668` (Tuya) terbuka, **ONVIF** aktif di `http://192.168.30.24:10000/onvif/device_service` |
+| IP | MAC Address | Hostname | RTSP & ONVIF | Path Stream Resmi |
+|---|---|---|---|---|
+| `192.168.30.14` | `9C:1C:37:09:ED:78` | `106135362` | RTSP `8554`, ONVIF `8000` (`http://192.168.30.14:8000/onvif/Media`) | `/Streaming/Channels/101` (Main), `/Streaming/Channels/102` (Sub `640x360` H.264) |
+| `192.168.30.17` | `F4:B1:9C:FA:BB:18` | `106001639` | RTSP `8554`, ONVIF `8000` (butuh kredensial ONVIF) | `/Streaming/Channels/101` (`401 Unauthorized`) |
+| `192.168.30.24` | `C0:2E:DF:9E:8B:59` | `TUYA_IPC` | RTSP `554`, ONVIF `10000` (`http://192.168.30.24:10000/onvif/media_service`) | `/V_ENC_000` (`2304x1296` HEVC), `/V_ENC_001` (`640x360` H.264) |
 
-### Catatan ONVIF `192.168.30.24`
-- Probe WS-Discovery (`UDP 3702`) mengembalikan `XAddrs: http://192.168.30.24:10000/onvif/device_service` dan `Media XAddr: http://192.168.30.24:10000/onvif/media_service`.
-- Semua kandidat path RTSP umum tanpa autentikasi mengembalikan `404 Not Found`.
-- Uji `GetProfiles` ke ONVIF dengan `admin` / `admin` mengembalikan `Sender not Authorized` (jam UTC kamera sinkron, jadi masalahnya murni username/password ONVIF belum cocok).
-- **Langkah lanjut:** atur/reset password ONVIF di aplikasi **Bardi Smart Home** (Settings → Onvif) untuk `.24`, lalu tambahkan query ONVIF (`GetStreamUri`) ke `rtsp_tool.py` agar URL RTSP resmi bisa diambil otomatis dari port `10000`.
+> **Catatan keamanan:** Jangan simpan username/password asli di file yang di-commit. Gunakan argumen CLI `--password` atau file `.env` lokal (sudah di-ignore di `.gitignore`).
 
-## Cara Pakai `rtsp_tool.py`
+## Daftar File
 
-Prasyarat: `python3` dan `ffmpeg` (`ffplay`, `ffprobe`) sudah terpasang.
+- `rtsp_tool.py` — Probe port & path RTSP (`probe`), ambil profil & URL RTSP resmi via ONVIF (`onvif`), serta buka viewer (`view`).
+- `viewer.py` — Launcher sederhana untuk membuka live video CCTV lewat `ffplay` (low-delay RTSP TCP).
+- `detect.py` — Deteksi objek real-time pada stream RTSP menggunakan OpenCV + YOLO11 (`ultralytics`) dengan reader multi-thread agar buffer tidak menumpuk.
+
+## Prasyarat
+
+- `python3` dan `ffmpeg` (`ffplay`, `ffprobe` via `brew install ffmpeg`) untuk `rtsp_tool.py` dan `viewer.py`.
+- Virtual environment `.venv` dengan `opencv-python` dan `ultralytics` untuk `detect.py`:
 
 ```bash
-# Ambil profil & URL RTSP resmi via ONVIF (port default 10000)
+python3 -m venv .venv
+.venv/bin/pip install opencv-python ultralytics
+```
+
+## Cara Pakai
+
+### 1. Ambil URL RTSP via ONVIF (`rtsp_tool.py`)
+
+```bash
+# Kamera .24 (ONVIF port 10000)
 python3 rtsp_tool.py onvif 192.168.30.24 --user admin
 
-# Uji port dan kandidat path RTSP
-python3 rtsp_tool.py probe 192.168.30.24 --user admin
+# Kamera .14 (ONVIF port 8000)
+python3 rtsp_tool.py onvif 192.168.30.14 --port 8000 --user admin
 
-# Uji satu path tertentu
-python3 rtsp_tool.py probe 192.168.30.24 --path /nama_path --user admin
+# Uji kandidat path RTSP manual
+python3 rtsp_tool.py probe 192.168.30.17 --port 8554 --user admin
+```
 
-# Buka viewer 1 kamera (tekan 'q' untuk keluar)
-python3 rtsp_tool.py view 192.168.30.24 --path /nama_path --user admin
+### 2. Tampilkan Live Video (`viewer.py`)
+
+```bash
+# Default: kamera .14 SubStream
+python3 viewer.py
+
+# Kamera .24 kualitas penuh atau SubStream
+python3 viewer.py --url rtsp://admin:<password>@192.168.30.24/V_ENC_000
+python3 viewer.py --url rtsp://admin:<password>@192.168.30.24/V_ENC_001
+
+# Tanpa audio
+python3 viewer.py --no-audio
+```
+
+### 3. Deteksi AI YOLO11 (`detect.py`)
+
+```bash
+# Deteksi orang real-time pada kamera .24 (SubStream)
+.venv/bin/python detect.py --cam 24
+
+# Kamera .14
+.venv/bin/python detect.py --cam 14
+
+# Simpan snapshot otomatis saat ada deteksi (jeda 10 detik)
+.venv/bin/python detect.py --cam 24 --save-dir snapshots
+
+# Pakai model kustom (mis. deteksi masker & helm)
+.venv/bin/python detect.py --cam 24 --model path/to/mask_helmet.pt --all-classes
 ```
 
 Opsional: buat file `.env` (jangan di-commit) berisi:
