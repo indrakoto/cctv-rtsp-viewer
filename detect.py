@@ -19,6 +19,7 @@ Contoh pemakaian:
 import argparse
 import math
 import os
+import queue
 import shutil
 import struct
 import subprocess
@@ -90,24 +91,63 @@ class LatestFrameReader:
 
 
 class BeepPlayer:
-    """Putar suara bip/buzzer berbeda untuk masker dan helm (non-blocking via afplay)."""
+    """Putar suara bip atau file MP3/WAV kustom untuk masker dan helm (non-blocking & antre)."""
 
-    def __init__(self, enabled: bool, cooldown: float = 3.0) -> None:
-        self.enabled = enabled
+    def __init__(
+        self,
+        enabled: bool,
+        cooldown: float = 3.0,
+        mask_sound: str | None = None,
+        helmet_sound: str | None = None,
+    ) -> None:
+        self.enabled = enabled or bool(mask_sound or helmet_sound)
         self.cooldown = cooldown
         self._last_played: dict[str, float] = {}
         self._sounds: dict[str, Path] = {}
-        self._afplay = shutil.which("afplay")
-        if self.enabled and self._afplay:
+        self._player_cmd = self._detect_player()
+        self._queue: queue.Queue[Path] = queue.Queue(maxsize=4)
+
+        if self.enabled and self._player_cmd:
             tmp_dir = Path(tempfile.gettempdir()) / "cctv_beeps"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            # Masker: 1 nada 880 Hz (140 ms)
-            self._sounds["mask"] = self._ensure_wav(tmp_dir / "beep_mask.wav", [(880.0, 0.14)])
-            # Helm: 2 nada cepat 1320 Hz (90 ms + jeda 60 ms + 90 ms)
-            self._sounds["helmet"] = self._ensure_wav(
-                tmp_dir / "beep_helmet.wav",
-                [(1320.0, 0.09), (0.0, 0.06), (1320.0, 0.09)],
-            )
+            if mask_sound and Path(mask_sound).is_file():
+                self._sounds["mask"] = Path(mask_sound)
+            else:
+                self._sounds["mask"] = self._ensure_wav(tmp_dir / "beep_mask.wav", [(880.0, 0.14)])
+
+            if helmet_sound and Path(helmet_sound).is_file():
+                self._sounds["helmet"] = Path(helmet_sound)
+            else:
+                self._sounds["helmet"] = self._ensure_wav(
+                    tmp_dir / "beep_helmet.wav",
+                    [(1320.0, 0.09), (0.0, 0.06), (1320.0, 0.09)],
+                )
+
+            threading.Thread(target=self._worker, daemon=True).start()
+
+    @staticmethod
+    def _detect_player() -> list[str] | None:
+        if afplay := shutil.which("afplay"):
+            return [afplay]
+        if ffplay := shutil.which("ffplay"):
+            return [ffplay, "-nodisp", "-autoexit", "-loglevel", "quiet"]
+        if mpg123 := shutil.which("mpg123"):
+            return [mpg123, "-q"]
+        return None
+
+    def _worker(self) -> None:
+        while True:
+            audio_path = self._queue.get()
+            try:
+                if self._player_cmd:
+                    subprocess.run(
+                        [*self._player_cmd, str(audio_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+            finally:
+                self._queue.task_done()
 
     @staticmethod
     def _ensure_wav(path: Path, segments: list[tuple[float, float]], sample_rate: int = 22050) -> Path:
@@ -121,7 +161,6 @@ class BeepPlayer:
                 if freq <= 0:
                     val = 0
                 else:
-                    # Envelope halus di awal/akhir agar tidak bunyi 'klik'
                     fade = min(1.0, i / 150.0, (n_samples - 1 - i) / 150.0)
                     val = int(amp * fade * math.sin(2.0 * math.pi * freq * i / sample_rate))
                 frames.extend(struct.pack("<h", val))
@@ -133,16 +172,19 @@ class BeepPlayer:
         return path
 
     def play(self, kind: str) -> None:
-        if not self.enabled or not self._afplay:
+        if not self.enabled or not self._player_cmd:
             return
-        wav = self._sounds.get(kind)
-        if not wav:
+        audio = self._sounds.get(kind)
+        if not audio:
             return
         now = time.monotonic()
         if (now - self._last_played.get(kind, 0.0)) < self.cooldown:
             return
         self._last_played[kind] = now
-        subprocess.Popen([self._afplay, str(wav)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self._queue.put_nowait(audio)
+        except queue.Full:
+            pass
 
 
 def resolve_device(requested: str | None) -> str:
@@ -242,26 +284,7 @@ def run_two_stage(
     )
     boxes = p_results[0].boxes
     if boxes is None or len(boxes) == 0:
-        # Fallback jika orang terlalu dekat sehingga tidak terdeteksi utuh sebagai 'person'
-        ppe_res = ppe_model.predict(
-            frame, conf=helmet_conf, imgsz=imgsz, classes=ppe_classes, device=device, verbose=False
-        )[0]
-        top_ppe = _pick_top_detection(ppe_res)
-        stable_ppe = smoother.update(0, "helmet", top_ppe[1] if top_ppe else None)
-        if stable_ppe and top_ppe and top_ppe[1] == stable_ppe:
-            counts[stable_ppe] += 1
-            _draw_box_label(annotated, top_ppe[0], stable_ppe, top_ppe[2])
-
-        if mask_model is not None:
-            mask_res = mask_model.predict(frame, conf=mask_conf, imgsz=imgsz, device=device, verbose=False)[0]
-            top_mask = _pick_top_detection(mask_res)
-            stable_mask = smoother.update(0, "mask", top_mask[1] if top_mask else None)
-            if stable_mask and top_mask and top_mask[1] == stable_mask:
-                counts[stable_mask] += 1
-                _draw_box_label(annotated, top_mask[0], stable_mask, top_mask[2])
-
-        total_hits = sum(v for k, v in counts.items() if k != "person")
-        return annotated, counts, total_hits
+        return annotated, counts, 0
 
     sorted_boxes = sorted(boxes.xyxy.tolist(), key=lambda b: (b[0] + b[2]) / 2.0)
 
@@ -350,12 +373,14 @@ def main() -> int:
         help=f"Mode deteksi (default: {default_mode})",
     )
     parser.add_argument("--model", help="Override path model YOLO (.pt / .onnx)")
-    parser.add_argument("--conf", type=float, default=0.35, help="Confidence threshold person/umum (default: 0.35)")
-    parser.add_argument("--helmet-conf", type=float, default=0.25, help="Confidence threshold helm (default: 0.25)")
-    parser.add_argument("--mask-conf", type=float, default=0.40, help="Confidence threshold masker (default: 0.40)")
+    parser.add_argument("--conf", type=float, default=0.50, help="Confidence threshold person/umum (default: 0.50)")
+    parser.add_argument("--helmet-conf", type=float, default=0.40, help="Confidence threshold helm (default: 0.40)")
+    parser.add_argument("--mask-conf", type=float, default=0.50, help="Confidence threshold masker (default: 0.50)")
     parser.add_argument("--smooth", type=int, default=5, help="Jendela stabilisasi label (frame, default: 5)")
     parser.add_argument("--beep", action="store_true", help="Bunyikan suara bip berbeda saat masker/helm terdeteksi")
-    parser.add_argument("--beep-cooldown", type=float, default=3.0, help="Jeda minimal antar-bip (detik, default: 3.0)")
+    parser.add_argument("--mask-sound", help="File audio kustom (.mp3/.wav) saat masker terdeteksi")
+    parser.add_argument("--helmet-sound", help="File audio kustom (.mp3/.wav) saat helm terdeteksi")
+    parser.add_argument("--beep-cooldown", type=float, default=3.0, help="Jeda minimal antar-suara (detik, default: 3.0)")
     parser.add_argument("--imgsz", type=int, default=640, help="Ukuran input YOLO (default: 640)")
     parser.add_argument("--device", help="Device inference (mps, cpu, cuda). Default: auto")
     parser.add_argument("--all-classes", action="store_true", help="Tampilkan semua kelas yang ada di model")
@@ -410,7 +435,7 @@ def main() -> int:
     model = YOLO(model_path)
     person_model = YOLO("yolo11n.pt") if args.mode == "two-stage" else None
     smoother = LabelSmoother(args.smooth)
-    beeper = BeepPlayer(args.beep, args.beep_cooldown)
+    beeper = BeepPlayer(args.beep, args.beep_cooldown, args.mask_sound, args.helmet_sound)
 
     save_dir = Path(args.save_dir) if args.save_dir else None
     if save_dir:

@@ -18,7 +18,9 @@ Semua kamera menggunakan **static DHCP lease** di MikroTik (`dhcp-iot`, `192.168
 
 - `rtsp_tool.py` — Probe port & path RTSP (`probe`), ambil profil & URL RTSP resmi via ONVIF (`onvif`), serta buka viewer (`view`).
 - `viewer.py` — Launcher sederhana untuk membuka live video CCTV lewat `ffplay` (low-delay RTSP TCP).
-- `detect.py` — Deteksi objek real-time pada stream RTSP menggunakan OpenCV + YOLO11 (`ultralytics`) dengan reader multi-thread agar buffer tidak menumpuk.
+- `detect.py` — Deteksi objek real-time pada stream RTSP menggunakan OpenCV + YOLO (`two-stage` masker & helm, stabilisasi label, dan suara bip/MP3).
+- `server.py` — Web Dashboard VMS Multi-Kamera (gaya Shinobi/ONVIF Manager) di `http://localhost:8090` dengan MJPEG stream, log snapshot, dan tambah kamera via ONVIF.
+- `export_onnx.py` — Ekspor model YOLO `.pt` ke `.onnx` untuk deployment ringan di mini-PC / Docker.
 
 ## Prasyarat
 
@@ -78,7 +80,42 @@ Model deteksi masker & helm (`models/ppe_mask_helmet.pt`, berbasis `keremberke/y
 
 # Pakai model kustom lain (.pt / .onnx)
 .venv/bin/python detect.py --cam 24 --model path/to/model.onnx --all-classes
+
+# Pakai suara rekaman MP3 sendiri untuk masker & helm
+.venv/bin/python detect.py --cam 14 --mode two-stage --model models/helmet_11m.pt \
+  --mask-sound sounds/masker.mp3 --helmet-sound sounds/helm.mp3
 ```
+
+### 4. Web Dashboard VMS Multi-Kamera (`server.py`)
+
+```bash
+# Jalankan dashboard web VMS di port 8090
+.venv/bin/python server.py
+
+# Dengan suara MP3 kustom
+.venv/bin/python server.py --mask-sound sounds/masker.mp3 --helmet-sound sounds/helm.mp3
+```
+
+Buka `http://localhost:8090` di browser untuk melihat grid kamera `.24` dan `.14`, log deteksi & snapshot, serta tambah kamera baru via RTSP atau Auto-ONVIF.
+
+### 5. Ekspor Model ke ONNX (`export_onnx.py`)
+
+```bash
+.venv/bin/python export_onnx.py
+```
+
+### 6. Jalankan di Docker (Mini-PC)
+
+1. Pastikan folder `models/` berisi model (`.pt` atau hasil ekspor `.onnx`) dan `cameras.json` sudah ada di folder proyek.
+2. Build dan jalankan container:
+
+```bash
+docker compose up -d --build
+```
+
+3. Buka `http://<IP_MINI_PC>:8090` di browser.
+
+*(Untuk suara ke speaker yang dicolok ke mini-PC, aktifkan bagian `devices: /dev/snd:/dev/snd` di `docker-compose.yml` dan arahkan `--mask-sound` / `--helmet-sound` ke file MP3 di folder `sounds/`.)*
 
 Opsional: buat file `.env` (jangan di-commit) berisi:
 

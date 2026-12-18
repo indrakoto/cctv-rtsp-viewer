@@ -1,0 +1,18 @@
+services:
+  ai-cctv-vms:
+    build: .
+    container_name: ai-cctv-vms
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./models:/app/models
+      - ./snapshots:/app/snapshots
+      - ./sounds:/app/sounds
+      - ./cameras.json:/app/cameras.json
+    # Aktifkan baris di bawah jika mini-PC dicolok speaker langsung (ALSA):
+    # devices:
+    #   - /dev/snd:/dev/snd
+    # group_add:
+    #   - audio
+    # Tambahkan --mask-sound /app/sounds/masker.mp3 --helmet-sound /app/sounds/helm.mp3 jika pakai MP3:
+    command: ["python", "server.py", "--host", "0.0.0.0", "--port", "8090"]
