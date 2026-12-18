@@ -96,6 +96,7 @@ class CameraWorker:
                 self.error = ""
                 reader = detect.LatestFrameReader(self.cfg.rtsp_url).start()
                 prev_time = time.monotonic()
+                last_infer = 0.0
                 empty_ticks = 0
 
                 while not self._stop_event.is_set():
@@ -112,35 +113,43 @@ class CameraWorker:
                     empty_ticks = 0
                     self.online = True
 
-                    with self.manager.infer_lock:
-                        annotated, counts, _ = detect.run_two_stage(
-                            frame,
-                            self.manager.person_model,
-                            self.manager.helmet_model,
-                            self.manager.mask_model,
-                            None,
-                            self._smoother,
-                            self.manager.person_conf,
-                            self.manager.helmet_conf,
-                            self.manager.mask_conf,
-                            640,
-                            self.manager.device,
-                        )
-
                     now = time.monotonic()
-                    self.fps = round(1.0 / max(now - prev_time, 1e-6), 1)
-                    prev_time = now
-                    self.counts = dict(counts)
+                    should_infer = (now - last_infer) >= self.manager.detect_interval
+                    if should_infer:
+                        last_infer = now
+                        with self.manager.infer_lock:
+                            annotated, counts, _ = detect.run_two_stage(
+                                frame,
+                                self.manager.person_model,
+                                self.manager.helmet_model,
+                                self.manager.mask_model,
+                                None,
+                                self._smoother,
+                                self.manager.person_conf,
+                                self.manager.helmet_conf,
+                                self.manager.mask_conf,
+                                self.manager.imgsz,
+                                self.manager.device,
+                            )
+                        self.counts = dict(counts)
+                        self._handle_alerts(annotated, self.counts)
+                        display = annotated
+                    else:
+                        display = frame.copy()
 
-                    summary = " | ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
+                    fps_now = time.monotonic()
+                    self.fps = round(1.0 / max(fps_now - prev_time, 1e-6), 1)
+                    prev_time = fps_now
+
+                    summary = " | ".join(f"{k}: {v}" for k, v in sorted(self.counts.items()))
                     hud = f"{self.cfg.name} | FPS: {self.fps:.1f}" + (f" | {summary}" if summary else "")
-                    cv2.putText(annotated, hud, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                    cv2.putText(display, hud, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-                    ok_jpg, buf = cv2.imencode(".jpg", annotated, [cv2.IMWRITE_JPEG_QUALITY, 75])
+                    ok_jpg, buf = cv2.imencode(".jpg", display, [cv2.IMWRITE_JPEG_QUALITY, 75])
                     if ok_jpg:
                         self.latest_jpeg = buf.tobytes()
 
-                    self._handle_alerts(annotated, counts)
+                    time.sleep(0.03)
             except Exception as exc:
                 self.online = False
                 self.error = str(exc)
@@ -205,25 +214,45 @@ class VMSManager:
         self.person_conf = app_args.person_conf if app_args else 0.55
         self.helmet_conf = app_args.helmet_conf if app_args else 0.55
         self.mask_conf = app_args.mask_conf if app_args else 0.55
+        self.detect_interval = (
+            app_args.detect_interval
+            if (app_args and app_args.detect_interval is not None)
+            else (0.25 if self.device == "cpu" else 0.0)
+        )
+        self.imgsz = (
+            app_args.imgsz
+            if (app_args and app_args.imgsz is not None)
+            else (480 if self.device == "cpu" else 640)
+        )
         self.smooth_window = 5
         self.snapshot_cooldown = 10.0
         self.audio_enabled = audio_enabled
 
-        helmet_11m = detect.BASE_DIR / "models" / "helmet_11m.pt" if hasattr(detect, "BASE_DIR") else Path(__file__).resolve().parent / "models" / "helmet_11m.pt"
-        if helmet_11m.is_file():
-            helmet_path = helmet_11m
-        elif detect.DEFAULT_HELMET_MODEL.is_file():
-            helmet_path = detect.DEFAULT_HELMET_MODEL
+        models_dir = BASE_DIR / "models"
+        helmet_11m = models_dir / "helmet_11m.pt"
+        # Di CPU (mini-PC), prioritaskan model nano (helmet.pt/onnx, ~4.5 GFLOPs) agar tidak lag;
+        # di GPU/MPS gunakan helmet_11m bila ada.
+        if self.device == "cpu":
+            helmet_path = detect.DEFAULT_HELMET_MODEL if detect.DEFAULT_HELMET_MODEL.is_file() else (
+                helmet_11m if helmet_11m.is_file() else detect.DEFAULT_PPE_MODEL
+            )
         else:
-            helmet_path = detect.DEFAULT_PPE_MODEL
-        print(f"[VMS] Memuat model di device '{self.device}'...")
-        self.person_model = YOLO(_prefer_onnx(BASE_DIR / "yolo11n.pt"), task="detect")
-        self.helmet_model = YOLO(_prefer_onnx(helmet_path), task="detect")
-        self.mask_model = (
-            YOLO(_prefer_onnx(detect.DEFAULT_MASK_MODEL), task="detect")
-            if detect.DEFAULT_MASK_MODEL.is_file()
-            else None
+            helmet_path = helmet_11m if helmet_11m.is_file() else (
+                detect.DEFAULT_HELMET_MODEL if detect.DEFAULT_HELMET_MODEL.is_file() else detect.DEFAULT_PPE_MODEL
+            )
+
+        person_candidate = models_dir / "yolo11n.pt" if (models_dir / "yolo11n.pt").is_file() or (models_dir / "yolo11n.onnx").is_file() else BASE_DIR / "yolo11n.pt"
+        person_loaded = _prefer_onnx(person_candidate)
+        helmet_loaded = _prefer_onnx(helmet_path)
+        mask_loaded = _prefer_onnx(detect.DEFAULT_MASK_MODEL) if detect.DEFAULT_MASK_MODEL.is_file() else None
+        print(
+            f"[VMS] Device: {self.device} | Interval AI: {self.detect_interval}s | imgsz: {self.imgsz}\n"
+            f"      person={Path(person_loaded).name}, helmet={Path(helmet_loaded).name}, "
+            f"mask={Path(mask_loaded).name if mask_loaded else 'None'}"
         )
+        self.person_model = YOLO(person_loaded, task="detect")
+        self.helmet_model = YOLO(helmet_loaded, task="detect")
+        self.mask_model = YOLO(mask_loaded, task="detect") if mask_loaded else None
         self.infer_lock = threading.Lock()
         self.beeper = detect.BeepPlayer(True, cooldown=3.0, mask_sound=mask_sound, helmet_sound=helmet_sound)
         self.events: deque[dict] = deque(maxlen=40)
@@ -432,6 +461,8 @@ def main() -> int:
     parser.add_argument("--person-conf", type=float, default=0.55, help="Threshold deteksi orang (default: 0.55)")
     parser.add_argument("--helmet-conf", type=float, default=0.55, help="Threshold deteksi helm (default: 0.55)")
     parser.add_argument("--mask-conf", type=float, default=0.55, help="Threshold deteksi masker (default: 0.55)")
+    parser.add_argument("--detect-interval", type=float, default=None, help="Jeda antar-deteksi AI per kamera (detik; default 0.25 CPU, 0.0 GPU)")
+    parser.add_argument("--imgsz", type=int, default=None, help="Ukuran input YOLO (default: 480 CPU, 640 GPU)")
     app_args = parser.parse_args()
 
     uvicorn.run(app, host=app_args.host, port=app_args.port, log_level="warning")
