@@ -259,7 +259,7 @@ class LabelSmoother:
         return top_label if top_count >= min_hits else None
 
 
-def run_two_stage(
+def detect_two_stage_boxes(
     frame,
     person_model: YOLO,
     ppe_model: YOLO,
@@ -271,11 +271,11 @@ def run_two_stage(
     mask_conf: float,
     imgsz: int,
     device: str,
-) -> tuple:
+) -> tuple[list[tuple[list[int], str, float | None]], Counter[str]]:
     """Tahap 1: deteksi person; Tahap 2: crop area kepala/atas untuk cek masker & helm."""
-    annotated = frame.copy()
     h, w = frame.shape[:2]
     counts: Counter[str] = Counter()
+    detections: list[tuple[list[int], str, float | None]] = []
 
     p_results = person_model.predict(
         frame,
@@ -287,14 +287,14 @@ def run_two_stage(
     )
     boxes = p_results[0].boxes
     if boxes is None or len(boxes) == 0:
-        return annotated, counts, 0
+        return detections, counts
 
     sorted_boxes = sorted(boxes.xyxy.tolist(), key=lambda b: (b[0] + b[2]) / 2.0)
 
     for slot, box in enumerate(sorted_boxes):
         x1, y1, x2, y2 = [int(v) for v in box]
         counts["person"] += 1
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 180, 0), 2)
+        detections.append(([x1, y1, x2, y2], "person", None))
 
         # Fokus ke area kepala/atas tubuh dengan padding lebih lega agar helm jarak 1m tidak terlalu mepet tepi crop
         pad_x = max(16, int((x2 - x1) * 0.20))
@@ -330,7 +330,6 @@ def run_two_stage(
             full_top = _pick_top_detection(full_ppe_res)
             if full_top and full_top[1] in POSITIVE_LABELS:
                 top_ppe = full_top
-                # Sudah koordinat full frame
                 offset_ppe = (0, 0)
             else:
                 offset_ppe = (cx1, cy1)
@@ -342,7 +341,7 @@ def run_two_stage(
             bx1, by1, bx2, by2 = top_ppe[0]
             ox, oy = offset_ppe
             counts[stable_ppe] += 1
-            _draw_box_label(annotated, [ox + bx1, oy + by1, ox + bx2, oy + by2], stable_ppe, top_ppe[2])
+            detections.append(([ox + bx1, oy + by1, ox + bx2, oy + by2], stable_ppe, top_ppe[2]))
 
         if mask_model is not None:
             mask_res = mask_model.predict(
@@ -357,8 +356,49 @@ def run_two_stage(
             if stable_mask and top_mask and top_mask[1] == stable_mask:
                 bx1, by1, bx2, by2 = top_mask[0]
                 counts[stable_mask] += 1
-                _draw_box_label(annotated, [cx1 + bx1, cy1 + by1, cx1 + bx2, cy1 + by2], stable_mask, top_mask[2])
+                detections.append(([cx1 + bx1, cy1 + by1, cx1 + bx2, cy1 + by2], stable_mask, top_mask[2]))
 
+    return detections, counts
+
+
+def draw_two_stage_overlay(frame, detections: list[tuple[list[int], str, float | None]]):
+    annotated = frame.copy()
+    for box, label, conf in detections:
+        if label == "person" or conf is None:
+            x1, y1, x2, y2 = box
+            cv2.rectangle(annotated, (x1, y1), (x2, y2), (255, 180, 0), 2)
+        else:
+            _draw_box_label(annotated, box, label, conf)
+    return annotated
+
+
+def run_two_stage(
+    frame,
+    person_model: YOLO,
+    ppe_model: YOLO,
+    mask_model: YOLO | None,
+    ppe_classes: list[int] | None,
+    smoother: LabelSmoother,
+    person_conf: float,
+    helmet_conf: float,
+    mask_conf: float,
+    imgsz: int,
+    device: str,
+) -> tuple:
+    detections, counts = detect_two_stage_boxes(
+        frame,
+        person_model,
+        ppe_model,
+        mask_model,
+        ppe_classes,
+        smoother,
+        person_conf,
+        helmet_conf,
+        mask_conf,
+        imgsz,
+        device,
+    )
+    annotated = draw_two_stage_overlay(frame, detections)
     total_hits = sum(v for k, v in counts.items() if k != "person")
     return annotated, counts, total_hits
 

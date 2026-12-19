@@ -81,16 +81,59 @@ class CameraWorker:
         self._stop_event = threading.Event()
         self._smoother = detect.LabelSmoother(manager.smooth_window)
         self._last_snapshot = 0.0
+        self._frame_lock = threading.Lock()
+        self._latest_raw = None
+        self._last_detections: list = []
         self._thread = threading.Thread(target=self._run, daemon=True)
+        self._ai_thread = threading.Thread(target=self._ai_loop, daemon=True)
 
     def start(self) -> None:
         if self.cfg.enabled:
             self._thread.start()
+            self._ai_thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        if self._ai_thread.is_alive():
+            self._ai_thread.join(timeout=2.0)
+
+    def _ai_loop(self) -> None:
+        """Jalankan AI di thread terpisah agar stream MJPEG tidak pernah menunggu infer_lock."""
+        while not self._stop_event.is_set():
+            with self._frame_lock:
+                frame = None if self._latest_raw is None else self._latest_raw.copy()
+            if frame is None or not self.online:
+                time.sleep(0.05)
+                continue
+
+            with self.manager.infer_lock:
+                detections, counts = detect.detect_two_stage_boxes(
+                    frame,
+                    self.manager.person_model,
+                    self.manager.helmet_model,
+                    self.manager.mask_model,
+                    None,
+                    self._smoother,
+                    self.manager.person_conf,
+                    self.manager.helmet_conf,
+                    self.manager.mask_conf,
+                    self.manager.imgsz,
+                    self.manager.device,
+                )
+
+            with self._frame_lock:
+                self._last_detections = detections
+                self.counts = dict(counts)
+
+            if any(k in detect.POSITIVE_LABELS for k in self.counts):
+                annotated = detect.draw_two_stage_overlay(frame, detections)
+                self._handle_alerts(annotated, self.counts)
+            elif self.manager.audio_enabled:
+                self._handle_alerts(frame, self.counts)
+
+            time.sleep(max(0.05, self.manager.detect_interval))
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -99,7 +142,6 @@ class CameraWorker:
                 self.error = ""
                 reader = detect.LatestFrameReader(self.cfg.rtsp_url).start()
                 prev_time = time.monotonic()
-                last_infer = 0.0
                 empty_ticks = 0
 
                 while not self._stop_event.is_set():
@@ -116,35 +158,18 @@ class CameraWorker:
                     empty_ticks = 0
                     self.online = True
 
-                    now = time.monotonic()
-                    should_infer = (now - last_infer) >= self.manager.detect_interval
-                    if should_infer:
-                        last_infer = now
-                        with self.manager.infer_lock:
-                            annotated, counts, _ = detect.run_two_stage(
-                                frame,
-                                self.manager.person_model,
-                                self.manager.helmet_model,
-                                self.manager.mask_model,
-                                None,
-                                self._smoother,
-                                self.manager.person_conf,
-                                self.manager.helmet_conf,
-                                self.manager.mask_conf,
-                                self.manager.imgsz,
-                                self.manager.device,
-                            )
-                        self.counts = dict(counts)
-                        self._handle_alerts(annotated, self.counts)
-                        display = annotated
-                    else:
-                        display = frame.copy()
+                    with self._frame_lock:
+                        self._latest_raw = frame
+                        detections = list(self._last_detections)
+                        counts = dict(self.counts)
+
+                    display = detect.draw_two_stage_overlay(frame, detections)
 
                     fps_now = time.monotonic()
                     self.fps = round(1.0 / max(fps_now - prev_time, 1e-6), 1)
                     prev_time = fps_now
 
-                    summary = " | ".join(f"{k}: {v}" for k, v in sorted(self.counts.items()))
+                    summary = " | ".join(f"{k}: {v}" for k, v in sorted(counts.items()))
                     hud = f"{self.cfg.name} | FPS: {self.fps:.1f}" + (f" | {summary}" if summary else "")
                     cv2.putText(display, hud, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
@@ -152,7 +177,7 @@ class CameraWorker:
                     if ok_jpg:
                         self.latest_jpeg = buf.tobytes()
 
-                    time.sleep(0.015)
+                    time.sleep(0.02)
             except Exception as exc:
                 self.online = False
                 self.error = str(exc)
