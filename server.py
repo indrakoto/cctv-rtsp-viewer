@@ -17,7 +17,10 @@ from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|max_delay;0|analyzeduration;500000|probesize;500000",
+)
 
 import cv2
 import numpy as np
@@ -149,7 +152,7 @@ class CameraWorker:
                     if ok_jpg:
                         self.latest_jpeg = buf.tobytes()
 
-                    time.sleep(0.03)
+                    time.sleep(0.015)
             except Exception as exc:
                 self.online = False
                 self.error = str(exc)
@@ -366,7 +369,7 @@ def stream_camera(cam_id: str):
                 b"--frame\r\n"
                 b"Content-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
             )
-            time.sleep(0.06)
+            time.sleep(0.03)
 
     return StreamingResponse(generate(), media_type="multipart/x-mixed-replace; boundary=frame")
 
