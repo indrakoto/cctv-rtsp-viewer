@@ -11,6 +11,7 @@ from ultralytics import YOLO
 
 MODELS_TO_EXPORT = [
     ("yolo11n.pt", 640),
+    ("models/helmet_11s.pt", 480),
     ("models/helmet_11m.pt", 480),
     ("models/helmet.pt", 480),
     ("models/face_mask.pt", 320),

@@ -240,7 +240,7 @@ class VMSManager:
         SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
         self.device = detect.resolve_device(None)
         self.person_conf = app_args.person_conf if app_args else 0.55
-        self.helmet_conf = app_args.helmet_conf if app_args else 0.55
+        self.helmet_conf = app_args.helmet_conf if app_args else 0.60
         self.mask_conf = app_args.mask_conf if app_args else 0.55
         self.detect_interval = (
             app_args.detect_interval
@@ -258,15 +258,20 @@ class VMSManager:
 
         models_dir = BASE_DIR / "models"
         helmet_11m = models_dir / "helmet_11m.pt"
-        # Di CPU (mini-PC), prioritaskan model nano (helmet.pt/onnx, ~4.5 GFLOPs) agar tidak lag;
-        # di GPU/MPS gunakan helmet_11m bila ada.
+        helmet_11s = models_dir / "helmet_11s.pt"
+        # Di CPU (mini-PC), prioritaskan helmet_11s (12 GFLOPs, jauh lebih akurat membedakan rambut vs helm)
         if self.device == "cpu":
-            helmet_path = detect.DEFAULT_HELMET_MODEL if detect.DEFAULT_HELMET_MODEL.is_file() else (
-                helmet_11m if helmet_11m.is_file() else detect.DEFAULT_PPE_MODEL
-            )
+            if helmet_11s.is_file() or (models_dir / "helmet_11s.onnx").is_file():
+                helmet_path = helmet_11s
+            elif detect.DEFAULT_HELMET_MODEL.is_file():
+                helmet_path = detect.DEFAULT_HELMET_MODEL
+            else:
+                helmet_path = helmet_11m if helmet_11m.is_file() else detect.DEFAULT_PPE_MODEL
         else:
             helmet_path = helmet_11m if helmet_11m.is_file() else (
-                detect.DEFAULT_HELMET_MODEL if detect.DEFAULT_HELMET_MODEL.is_file() else detect.DEFAULT_PPE_MODEL
+                helmet_11s if helmet_11s.is_file() else (
+                    detect.DEFAULT_HELMET_MODEL if detect.DEFAULT_HELMET_MODEL.is_file() else detect.DEFAULT_PPE_MODEL
+                )
             )
 
         person_candidate = models_dir / "yolo11n.pt" if (models_dir / "yolo11n.pt").is_file() or (models_dir / "yolo11n.onnx").is_file() else BASE_DIR / "yolo11n.pt"
@@ -487,7 +492,7 @@ def main() -> int:
     parser.add_argument("--helmet-sound", help="Path file MP3/WAV saat helm terdeteksi")
     parser.add_argument("--mute", action="store_true", help="Mulai dengan suara nonaktif")
     parser.add_argument("--person-conf", type=float, default=0.55, help="Threshold deteksi orang (default: 0.55)")
-    parser.add_argument("--helmet-conf", type=float, default=0.55, help="Threshold deteksi helm (default: 0.55)")
+    parser.add_argument("--helmet-conf", type=float, default=0.60, help="Threshold deteksi helm (default: 0.60)")
     parser.add_argument("--mask-conf", type=float, default=0.55, help="Threshold deteksi masker (default: 0.55)")
     parser.add_argument("--detect-interval", type=float, default=None, help="Jeda antar-deteksi AI per kamera (detik; default 0.25 CPU, 0.0 GPU)")
     parser.add_argument("--imgsz", type=int, default=None, help="Ukuran input YOLO (default: 480 CPU, 640 GPU)")
